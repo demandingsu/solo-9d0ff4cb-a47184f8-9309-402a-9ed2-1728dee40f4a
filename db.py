@@ -1,4 +1,13 @@
-"""SQLite 存取：核对单、袋子初始数据、倒袋记录、补记记录。"""
+"""SQLite 存取：核对单、袋子初始数据、倒袋记录、补记记录。
+
+补记（measurements）支持“撤回”软删除：
+- status='active'    仍有效，参与核算、放行与补记校验；
+- status='withdrawn' 已被志愿者对照纸本勾选撤回，原数与步号保留，
+  但不再参与任何核算、放行或校验。
+
+旧版本数据库没有 status / withdrawn_at 列，init_db() 会自动迁移，
+因此“两笔矛盾清点”这类旧单在升级后仍可打开、可诊断、可撤回修复。
+"""
 import os
 import sqlite3
 
@@ -31,9 +40,18 @@ CREATE TABLE IF NOT EXISTS measurements (
     after_step INTEGER NOT NULL CHECK (after_step >= 0),
     bag_no INTEGER NOT NULL,
     wrong INTEGER NOT NULL CHECK (wrong >= 0),
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'withdrawn')),
+    withdrawn_at TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 """
+
+# 旧库迁移：列名 -> 加列语句。SQLite 的 ALTER TABLE ADD COLUMN 支持
+# 带常量默认值的 NOT NULL 列，旧行自动填为 'active'（即升级前全部有效）。
+MIGRATIONS = (
+    ("status", "ALTER TABLE measurements ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"),
+    ("withdrawn_at", "ALTER TABLE measurements ADD COLUMN withdrawn_at TEXT"),
+)
 
 
 def db_path():
@@ -59,10 +77,31 @@ def close_db(exception=None):
         db.close()
 
 
+def migrate(conn):
+    """对已存在的旧表补齐新列与索引；幂等，可重复执行、可并发启动。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(measurements)")}
+    for col, ddl in MIGRATIONS:
+        if col not in cols:
+            try:
+                conn.execute(ddl)
+            except sqlite3.OperationalError as exc:
+                # 多进程同时启动时，可能另一个进程刚完成同一 ALTER。
+                if "duplicate column name" not in str(exc).lower():
+                    raise
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_measurements_case_status "
+        "ON measurements(case_id, status)"
+    )
+    conn.commit()
+
+
 def init_db():
     path = db_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     conn = sqlite3.connect(path)
-    conn.executescript(SCHEMA)
-    conn.commit()
-    conn.close()
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.executescript(SCHEMA)
+        migrate(conn)
+    finally:
+        conn.close()

@@ -35,6 +35,7 @@ class Measurement:
     after_step: int  # 0 表示初始状态（任何倒袋之前），k 表示第 k 次倒袋之后
     bag: int
     wrong: int
+    mid: int | None = None  # 数据库 measurements.id；仅用于冲突定位/撤回，求解不依赖
 
 
 class Model:
@@ -150,7 +151,11 @@ class Model:
 
 
 def compute_results(model):
-    """各袋当前总粒数与错种数范围，按复查优先级排序（下限高者优先，其次上限高者）。"""
+    """各袋当前总粒数与错种数范围，按复查优先级排序（下限高者优先，其次上限高者）。
+
+    仅在 model 全部记录自洽时调用；矛盾时 bag_range 会抛出 RuntimeError，
+    调用方应先用 consistency_report 判定。
+    """
     rows = []
     for bag in model.bags:
         lo, hi = model.bag_range(bag)
@@ -167,3 +172,132 @@ def compute_results(model):
     for idx, r in enumerate(rows, start=1):
         r["priority"] = idx
     return rows
+
+
+def _step_text(m):
+    return "初始（倒袋前）" if m.after_step == 0 else f"第{m.after_step}次倒袋后"
+
+
+def _measurement_label(m):
+    mid = f"补记#{m.mid} " if m.mid is not None else "补记 "
+    return f"{mid}{_step_text(m)}第{m.bag}袋错种={m.wrong}"
+
+
+def consistency_report(model):
+    """诊断 model（初始数 + 全部倒袋 + 有效补记）是否自洽。
+
+    与直接调用 compute_results 不同，本函数绝不抛异常：旧单里两笔互相矛盾的
+    清点也能得到结构化结论，供核对页/JSON 标明冲突、暂停放行，以及撤回校验
+    给出原因。
+
+    返回 dict：
+      ok           全部记录是否相容；
+      reason       面向志愿者的中文原因（ok 时为 None）；
+      suspect_mids 疑似填错、建议对照纸本核查的补记数据库 id 列表；
+      pair         能定位到的一对互斥补记 id（无法成对定位时为 None）。
+    """
+    ms = list(model.measurements)
+
+    # 1) 引用完整性与时点范围（兼容历史脏数据，避免索引异常）。
+    for m in ms:
+        if m.bag not in model.bags:
+            return {
+                "ok": False,
+                "reason": f"{_measurement_label(m)}引用了未登记的第{m.bag}袋，无法参与核算。",
+                "suspect_mids": [m.mid] if m.mid is not None else [],
+                "pair": None,
+            }
+        if not isinstance(m.after_step, int) or m.after_step < 0 or m.after_step > model.T:
+            return {
+                "ok": False,
+                "reason": f"{_measurement_label(m)}的清点时点超出已登记的 {model.T} 次倒袋范围。",
+                "suspect_mids": [m.mid] if m.mid is not None else [],
+                "pair": None,
+            }
+
+    # 2) 初始时点补记必须与袋子初始登记值逐字相等。
+    for m in ms:
+        if m.after_step == 0 and m.wrong != model.init_wrong[m.bag]:
+            return {
+                "ok": False,
+                "reason": (
+                    "初始数据与清点记录冲突："
+                    f"{_measurement_label(m)} 与第{m.bag}袋初始登记错种数 "
+                    f"{model.init_wrong[m.bag]} 不一致。"
+                ),
+                "suspect_mids": [m.mid] if m.mid is not None else [],
+                "pair": None,
+            }
+
+    # 3) 每条补记自身不能超过该袋当时总粒数。
+    for m in ms:
+        limit = model.total_at(m.bag, m.after_step)
+        if m.wrong > limit:
+            return {
+                "ok": False,
+                "reason": (
+                    f"{_measurement_label(m)}不可能成立：{_step_text(m)}第{m.bag}袋总共只有 "
+                    f"{limit} 粒。"
+                ),
+                "suspect_mids": [m.mid] if m.mid is not None else [],
+                "pair": None,
+            }
+
+    # 4) 整体 MILP 可行性。
+    ok, _ = model._solve(None)
+    if ok:
+        return {"ok": True, "reason": None, "suspect_mids": [], "pair": None}
+
+    init_view = {i: (model.init_total[i], model.init_wrong[i]) for i in model.bags}
+
+    def sub_model(records):
+        return Model(init_view, list(model.ops), records)
+
+    # 5) 单条即与初始数/倒袋不相容（理论上正常录入会被拦截，旧单可能存在）。
+    for m in ms:
+        if not sub_model([m])._solve(None)[0]:
+            return {
+                "ok": False,
+                "reason": (
+                    f"{_measurement_label(m)}与袋子初始数或全部倒袋记录不相容，模型无解。"
+                    "请对照纸本核对该条补记后撤回。"
+                ),
+                "suspect_mids": [m.mid] if m.mid is not None else [],
+                "pair": None,
+            }
+
+    # 6) 成对定位互相矛盾的清点（典型旧单：两笔互斥清点同时在单上）。
+    for i in range(len(ms)):
+        for j in range(i + 1, len(ms)):
+            mi, mj = ms[i], ms[j]
+            if not sub_model([mi, mj])._solve(None)[0]:
+                return {
+                    "ok": False,
+                    "reason": (
+                        "两笔清点互相矛盾，无法同时成立："
+                        f"{_measurement_label(mi)}；{_measurement_label(mj)}。"
+                        "结合袋子初始数与全部倒袋记录，错种流向不存在满足两者的分法。"
+                        "请对照纸本确认哪一条填错，勾选后撤回；撤回后余下记录必须全部相容。"
+                    ),
+                    "suspect_mids": [x.mid for x in (mi, mj) if x.mid is not None],
+                    "pair": (mi.mid, mj.mid) if mi.mid is not None and mj.mid is not None else None,
+                }
+
+    # 7) 多条记录共同导致无解（不存在单一矛盾对）。
+    return {
+        "ok": False,
+        "reason": (
+            "全部有效补记合在一起与初始数、倒袋记录不相容（可能是三条及以上记录共同冲突）。"
+            "请对照纸本逐条核对并勾选填错的补记撤回，直到余下记录自洽。"
+        ),
+        "suspect_mids": [m.mid for m in ms if m.mid is not None],
+        "pair": None,
+    }
+
+
+def safe_results(model):
+    """供网页/JSON 使用：返回 (report, rows)。矛盾时 rows 为 None。"""
+    report = consistency_report(model)
+    if not report["ok"]:
+        return report, None
+    return report, compute_results(model)

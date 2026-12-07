@@ -6,16 +6,26 @@
   <p class="muted">
     创建时间：{{ case.created_at }}
     <form class="inline-form" method="post" action="{{ url_for('reset_case', cid=case.id) }}"
-          onsubmit="return confirm('确定清空该核对单的全部记录？');">
+          onsubmit="return confirm('确定清空该核对单的全部记录？此操作会删除袋子、倒袋与全部补记（含已撤回留档）。');">
       <button class="danger" type="submit">清空重填</button>
     </form>
   </p>
 </section>
 
+{% if conflict %}
+<div class="conflict-banner" role="alert">
+  <h3>⚠ 该核对单的清点记录互相矛盾，核对结果与放行已暂停</h3>
+  <p>{{ conflict_reason }}</p>
+  <p>袋子初始数、倒袋记录和全部清点记录（含矛盾条目）仍可在下方查阅。请志愿者对照纸质清点单，
+     在 <a href="#measurements">第三节“补记清点结果”</a> 勾选填错的补记并执行撤回；
+     只有撤回后余下记录与初始数和全部倒袋记录相容，撤回才会生效，届时页面与 JSON 才恢复核算。</p>
+</div>
+{% endif %}
+
 <section>
   <h2>一、袋子初始数据（最多 {{ max_bags }} 袋）</h2>
   {% if locked %}
-    <p class="muted">已有倒袋或补记记录，初始数据已锁定。</p>
+    <p class="muted">已有倒袋或补记记录（含已撤回留档），初始数据已锁定。</p>
     <table>
       <tr><th>袋号</th><th>初始总粒数</th><th>初始错种数</th></tr>
       {% for b in bag_rows %}
@@ -65,7 +75,7 @@
     <table>
       <tr><th>次序</th><th>从</th><th>到</th><th>粒数</th></tr>
       {% for o in ops %}
-      <tr><td>第{{ loop.index }}次</td><td>第{{ o.src }}袋</td><td>第{{ o.dst }}袋</td><td>{{ o.amount }}</td></tr>
+      <tr><td>第{{ loop.index }}次（步号 {{ loop.index }}）</td><td>第{{ o.src }}袋</td><td>第{{ o.dst }}袋</td><td>{{ o.amount }}</td></tr>
       {% endfor %}
     </table>
     {% endif %}
@@ -74,8 +84,10 @@
   {% endif %}
 </section>
 
-<section>
-  <h2>三、补记清点结果</h2>
+<section id="measurements">
+  <h2>三、补记清点结果
+    <span class="muted">（有效 {{ active_ms_count }} 条{% if withdrawn_ms_count %}，已撤回 {{ withdrawn_ms_count }} 条{% endif %}）</span>
+  </h2>
   {% if bags %}
   <form method="post" action="{{ url_for('add_measurement', cid=case.id) }}">
     在
@@ -92,20 +104,54 @@
     ，准确错种数 <input type="number" name="wrong" min="0" required style="width:100px"> 粒
     <button type="submit">补记并重算</button>
   </form>
-  <p class="muted">补记与已有记录相抵触时会被退回，原结果保持不变。</p>
+  <p class="muted">新补记会与“仍有效”的记录一起校验，相抵触时被退回，原结果保持不变；已撤回的记录不参与校验。</p>
+
   {% if ms_view %}
-  <table>
-    <tr><th>#</th><th>时点</th><th>袋号</th><th>准确错种数</th><th>登记时间</th></tr>
-    {% for m in ms_view %}
-    <tr>
-      <td>{{ loop.index }}</td>
-      <td>{% if m.step == 0 %}初始{% else %}第{{ m.step }}次倒袋后{% endif %}</td>
-      <td>第{{ m.bag }}袋</td>
-      <td>{{ m.wrong }}</td>
-      <td>{{ m.created_at }}</td>
-    </tr>
-    {% endfor %}
-  </table>
+  <form class="withdraw-form" method="post"
+        action="{{ url_for('withdraw_measurements', cid=case.id) }}">
+    <table>
+      <tr>
+        <th>勾选撤回</th><th>补记编号</th><th>时点（步号）</th><th>袋号</th>
+        <th>准确错种数</th><th>状态</th><th>登记时间</th>
+      </tr>
+      {% for m in ms_view %}
+      <tr class="{{ 'conflict-row' if m.suspect and m.status == 'active' else '' }} {{ 'withdrawn-row' if m.status == 'withdrawn' else '' }}">
+        <td class="checkbox-cell">
+          {% if m.status == 'active' %}
+          <input type="checkbox" name="withdraw_ids" value="{{ m.id }}"
+                 title="对照纸本确认该条填错后勾选">
+          {% else %}<span class="muted">已留档</span>{% endif %}
+        </td>
+        <td>#{{ m.id }}</td>
+        <td>{% if m.step == 0 %}初始（步号 0）{% else %}第{{ m.step }}次倒袋后（步号 {{ m.step }}）{% endif %}</td>
+        <td>第{{ m.bag }}袋</td>
+        <td><span class="num">{{ m.wrong }}</span></td>
+        <td>
+          {% if m.status == 'withdrawn' %}
+            <span class="withdrawn-tag">已撤回</span>
+            {% if m.withdrawn_at %}<br><span class="muted">撤回于 {{ m.withdrawn_at }}</span>{% endif %}
+          {% else %}
+            <span class="status-active">有效</span>
+            {% if m.suspect %}<br><span class="bad-tag">冲突疑似</span>{% endif %}
+          {% endif %}
+        </td>
+        <td>{{ m.created_at }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+    <div class="hint-box">
+      撤回规则：勾选的补记会<b>保留原错种数与步号</b>，仅标记为“已撤回”留档；
+      撤回生效前系统会校验“余下有效补记 + 袋子初始数 + 全部倒袋记录”仍然相容。
+      若仍有矛盾、所选记录已被撤回或已被清空，会说明原因且<b>整次撤回不生效</b>。
+      此后核算、放行与补记校验只使用有效记录。
+    </div>
+    <button class="danger" type="submit"
+            onclick="return confirm('确定撤回勾选的补记？撤回前会校验剩余记录是否仍然自洽。');">
+      撤回勾选的补记
+    </button>
+  </form>
+  {% else %}
+  <p class="muted">还没有补记记录。志愿者完成纸本清点后，可在上方登记准确错种数。</p>
   {% endif %}
   {% else %}
     <p class="muted">请先保存袋子初始数据。</p>
@@ -114,7 +160,16 @@
 
 <section>
   <h2>四、核对结果（按复查优先级排序）</h2>
-  {% if results %}
+  {% if conflict %}
+  <div class="conflict-banner" style="margin-bottom:0">
+    <h3><span class="pause-tag">暂停放行</span> 冲突未解除，不输出范围与放行结论</h3>
+    <p>{{ conflict_reason }}</p>
+    <p>请回到 <a href="#measurements">第三节</a> 勾选并撤回填错的补记；冲突解除后本表自动恢复。
+       机器可读的同一份冲突状态见
+       <a href="{{ url_for('results_json', cid=case.id) }}">results.json</a>
+       （<code>conflict=true</code>、<code>release_suspended=true</code>）。</p>
+  </div>
+  {% elif results %}
   <table>
     <tr><th>复查优先级</th><th>袋号</th><th>当前总粒数</th><th>错种下限</th><th>错种上限</th><th>结论</th></tr>
     {% for r in results %}
@@ -131,7 +186,8 @@
     </tr>
     {% endfor %}
   </table>
-  <p class="muted">规则：错种下限最高的袋优先复查，下限相同比上限；只有错种上限为 0 的袋才放行。</p>
+  <p class="muted">规则：错种下限最高的袋优先复查，下限相同比上限；只有错种上限为 0 的袋才放行。
+     核算仅使用“有效”补记；已撤回记录不参与。</p>
   {% else %}
   <p class="muted">保存袋子初始数据后显示结果。</p>
   {% endif %}

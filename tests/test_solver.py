@@ -4,7 +4,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from solver import Measurement, Model, Op, compute_results
+from solver import Measurement, Model, Op, compute_results, consistency_report, safe_results
 
 
 def make(bags, ops=(), ms=()):
@@ -101,3 +101,50 @@ def test_priority_ordering():
     assert by_bag[3]["priority"] == 1  # 上限最高（下限并列 0 时比上限）
     assert by_bag[1]["priority"] == 2
     assert by_bag[2]["priority"] == 3
+
+
+def test_consistency_report_locates_contradictory_pair():
+    # 旧单：两条互相矛盾的清点同时存在，compute_results 会抛错，
+    # 而 consistency_report 必须给出结论与疑似 pair，且不抛异常。
+    m = make(
+        {1: (100, 10), 2: (0, 0)},
+        [(1, 2, 30)],
+        [(1, 1, 0, 1), (1, 2, 3, 2)],
+    )
+    rep = consistency_report(m)
+    assert rep["ok"] is False
+    assert rep["pair"] == (1, 2)
+    assert set(rep["suspect_mids"]) == {1, 2}
+    assert "矛盾" in rep["reason"] and "#1" in rep["reason"] and "#2" in rep["reason"]
+
+    report, rows = safe_results(m)
+    assert report["ok"] is False and rows is None
+
+
+def test_consistency_report_ok_after_conflicting_record_removed():
+    m = make(
+        {1: (100, 10), 2: (0, 0)},
+        [(1, 2, 30)],
+        [(1, 1, 0, 1)],  # 撤回 m2 后只剩这一条
+    )
+    rep = consistency_report(m)
+    assert rep["ok"] is True and rep["reason"] is None
+    _, rows = safe_results(m)
+    by_bag = {r["bag"]: r for r in rows}
+    assert (by_bag[1]["min_wrong"], by_bag[1]["max_wrong"]) == (0, 0)
+    assert (by_bag[2]["min_wrong"], by_bag[2]["max_wrong"]) == (10, 10)
+
+
+def test_consistency_report_step0_conflict():
+    m = make({1: (100, 10)}, [], [(0, 1, 5, 7)])
+    rep = consistency_report(m)
+    assert rep["ok"] is False
+    assert rep["suspect_mids"] == [7]
+    assert "初始" in rep["reason"]
+
+
+def test_consistency_report_handles_bad_reference():
+    m = make({1: (100, 10), 2: (0, 0)}, [(1, 2, 30)], [(1, 9, 0, 8)])
+    rep = consistency_report(m)
+    assert rep["ok"] is False
+    assert "未登记" in rep["reason"]

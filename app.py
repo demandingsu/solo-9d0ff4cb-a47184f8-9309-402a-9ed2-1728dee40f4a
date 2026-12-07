@@ -1,5 +1,6 @@
 """Flask 核对页：豆种混装后各袋错种数范围核对。"""
 import os
+import sqlite3
 
 from flask import (
     Flask,
@@ -13,7 +14,15 @@ from flask import (
 )
 
 import db as dbmod
-from solver import MAX_BAGS, MAX_OPS, Measurement, Model, Op, compute_results
+from solver import (
+    MAX_BAGS,
+    MAX_OPS,
+    Measurement,
+    Model,
+    Op,
+    consistency_report,
+    compute_results,
+)
 
 
 def create_app():
@@ -56,7 +65,13 @@ def create_app():
         ms_rows = db.execute(
             "SELECT * FROM measurements WHERE case_id=? ORDER BY id", (cid,)
         ).fetchall()
-        ms = [Measurement(r["after_step"], r["bag_no"], r["wrong"]) for r in ms_rows]
+        # 只有 status='active' 的补记参与核算、放行与校验；
+        # 已撤回的记录仍随 ms_rows 传给页面展示（保留原数与步号）。
+        ms = [
+            Measurement(r["after_step"], r["bag_no"], r["wrong"], mid=r["id"])
+            for r in ms_rows
+            if r["status"] == "active"
+        ]
         return case, bags, ops, ms, ms_rows
 
     @app.get("/")
@@ -67,7 +82,9 @@ def create_app():
             SELECT c.*,
               (SELECT COUNT(*) FROM bags  b WHERE b.case_id = c.id) AS bag_count,
               (SELECT COUNT(*) FROM ops   o WHERE o.case_id = c.id) AS op_count,
-              (SELECT COUNT(*) FROM measurements m WHERE m.case_id = c.id) AS ms_count
+              (SELECT COUNT(*) FROM measurements m WHERE m.case_id = c.id) AS ms_count,
+              (SELECT COUNT(*) FROM measurements m
+                 WHERE m.case_id = c.id AND m.status = 'withdrawn') AS withdrawn_count
             FROM cases c ORDER BY c.id DESC
             """
         ).fetchall()
@@ -85,8 +102,20 @@ def create_app():
     def case_page(cid):
         case, bags, ops, ms, ms_rows = load_case_or_404(cid)
         model = Model(bags, ops, ms) if bags else None
-        results = compute_results(model) if model else None
-        locked = bool(ops) or bool(ms)
+        # 矛盾旧单也必须能打开：先做不抛异常的一致性诊断，矛盾时不给结果表，
+        # 由页面标明冲突并暂停放行，等待志愿者勾选撤回。
+        report = consistency_report(model) if model is not None else {
+            "ok": True,
+            "reason": None,
+            "suspect_mids": [],
+            "pair": None,
+        }
+        conflict = not report["ok"]
+        results = None
+        if model is not None and not conflict:
+            results = compute_results(model)
+        # 只要存在过倒袋或任何补记（含已撤回，仍留档），初始数据就锁定。
+        locked = bool(ops) or bool(ms_rows)
         prefill = {
             i: {"total": bags[i][0], "wrong": bags[i][1]} if i in bags else None
             for i in range(1, MAX_BAGS + 1)
@@ -94,15 +123,22 @@ def create_app():
         bag_rows = [
             {"no": i, "total": bags[i][0], "wrong": bags[i][1]} for i in sorted(bags)
         ]
+        suspect_ids = set(report.get("suspect_mids") or [])
         ms_view = [
             {
+                "id": r["id"],
                 "step": r["after_step"],
                 "bag": r["bag_no"],
                 "wrong": r["wrong"],
+                "status": r["status"],
+                "withdrawn_at": r["withdrawn_at"],
                 "created_at": r["created_at"],
+                "suspect": r["id"] in suspect_ids,
             }
             for r in ms_rows
         ]
+        active_ms_count = sum(1 for m in ms_view if m["status"] == "active")
+        withdrawn_ms_count = len(ms_view) - active_ms_count
         return render_template(
             "case.html",
             case=case,
@@ -111,7 +147,12 @@ def create_app():
             prefill=prefill,
             ops=ops,
             ms_view=ms_view,
+            active_ms_count=active_ms_count,
+            withdrawn_ms_count=withdrawn_ms_count,
             results=results,
+            conflict=conflict,
+            conflict_reason=report["reason"],
+            suspect_ids=suspect_ids,
             locked=locked,
             max_bags=MAX_BAGS,
             max_ops=MAX_OPS,
@@ -119,9 +160,9 @@ def create_app():
 
     @app.post("/case/<int:cid>/bags")
     def save_bags(cid):
-        case, bags, ops, ms, _ = load_case_or_404(cid)
-        if ops or ms:
-            flash("已有倒袋或补记记录，初始数据已锁定；如需重来请点“清空重填”。", "error")
+        case, bags, ops, ms, ms_rows = load_case_or_404(cid)
+        if ops or ms_rows:
+            flash("已有倒袋或补记记录（含已撤回留档），初始数据已锁定；如需重来请点“清空重填”。", "error")
             return redirect(url_for("case_page", cid=cid))
         errors = []
         parsed = {}
@@ -246,9 +287,150 @@ def create_app():
 
     @app.get("/case/<int:cid>/results.json")
     def results_json(cid):
-        case, bags, ops, ms, _ = load_case_or_404(cid)
-        results = compute_results(Model(bags, ops, ms)) if bags else []
-        return jsonify({"case": cid, "results": results})
+        case, bags, ops, ms, ms_rows = load_case_or_404(cid)
+        if not bags:
+            return jsonify(
+                {
+                    "case": cid,
+                    "conflict": False,
+                    "reason": None,
+                    "release_suspended": False,
+                    "results": [],
+                }
+            )
+        model = Model(bags, ops, ms)
+        report = consistency_report(model)
+        if not report["ok"]:
+            # 矛盾旧单不再 500：明确标出冲突并暂停放行，结果范围留空。
+            return jsonify(
+                {
+                    "case": cid,
+                    "conflict": True,
+                    "reason": report["reason"],
+                    "conflicting_measurement_ids": report["suspect_mids"],
+                    "release_suspended": True,
+                    "results": [],
+                }
+            )
+        results = compute_results(model)
+        return jsonify(
+            {
+                "case": cid,
+                "conflict": False,
+                "reason": None,
+                "release_suspended": False,
+                "results": results,
+            }
+        )
+
+    def _parse_withdraw_ids():
+        """从勾选表单收集补记 id；兼容 withdraw_ids / ids 与单值字段。"""
+        raw_values = []
+        for field in ("withdraw_ids", "ids", "withdraw_id", "id"):
+            raw_values.extend(request.form.getlist(field))
+        ids, bad = [], []
+        for raw in raw_values:
+            try:
+                mid = int(str(raw).strip())
+            except (TypeError, ValueError):
+                bad.append(str(raw))
+                continue
+            if mid <= 0:
+                bad.append(str(raw))
+            elif mid not in ids:
+                ids.append(mid)
+        return ids, bad
+
+    def _measurement_label(row):
+        when = "初始时点" if row["after_step"] == 0 else f"第{row['after_step']}次倒袋后"
+        return f"补记#{row['id']}（{when}，第{row['bag_no']}袋错种={row['wrong']}）"
+
+    @app.post("/case/<int:cid>/measurements/withdraw")
+    @app.post("/case/<int:cid>/withdraw-measurements")
+    @app.post("/case/<int:cid>/withdraw")
+    def withdraw_measurements(cid):
+        """志愿者对照纸本勾选填错的补记，整批撤回。
+
+        只有全部前置校验与“撤回后剩余记录仍自洽”通过时才写库；
+        任一条件不满足则整次撤回不生效（不更新任何行）并说明原因。
+        被撤回的补记保留原错种数与步号，仅把 status 置为 withdrawn。
+        """
+        case, bags, ops, active_ms, ms_rows = load_case_or_404(cid)
+        ids, bad = _parse_withdraw_ids()
+        if bad:
+            flash(f"撤回请求含无效的补记编号 {bad}，整次撤回未生效，没有记录被改动。", "error")
+            return redirect(url_for("case_page", cid=cid))
+        if not ids:
+            flash("请先在补记清单中勾选需要撤回的填错记录，再点“撤回勾选的补记”。", "error")
+            return redirect(url_for("case_page", cid=cid))
+
+        rows_by_id = {r["id"]: r for r in ms_rows}
+
+        # 前置条件一：所选记录必须仍属于本核对单且存在（未被“清空重填”等删掉）。
+        missing = [mid for mid in ids if mid not in rows_by_id]
+        if missing:
+            flash(
+                "整次撤回未生效：所选补记 "
+                + "、".join(f"#{mid}" for mid in missing)
+                + " 已不存在（核对单可能已被“清空重填”或记录已被清除）。请刷新核对页后重新勾选。",
+                "error",
+            )
+            return redirect(url_for("case_page", cid=cid))
+
+        # 前置条件二：不能重复撤回已经标为“已撤回”的记录。
+        already = [rows_by_id[mid] for mid in ids if rows_by_id[mid]["status"] == "withdrawn"]
+        if already:
+            labels = "；".join(_measurement_label(r) for r in already)
+            flash(
+                f"整次撤回未生效：{labels} 此前已标记为“已撤回”，不能重复撤回。"
+                "其余勾选也未改动。",
+                "error",
+            )
+            return redirect(url_for("case_page", cid=cid))
+
+        selected = set(ids)
+        remaining_rows = [
+            r for r in ms_rows if r["status"] == "active" and r["id"] not in selected
+        ]
+        remaining_ms = [
+            Measurement(r["after_step"], r["bag_no"], r["wrong"], mid=r["id"])
+            for r in remaining_rows
+        ]
+
+        # 前置条件三：撤回生效后，余下补记必须与初始数和全部倒袋记录相容。
+        if bags:
+            report = consistency_report(Model(bags, ops, remaining_ms))
+            if not report["ok"]:
+                flash(
+                    "整次撤回未生效：撤回这些记录后，余下补记仍有矛盾——"
+                    + report["reason"]
+                    + " 请对照纸本重新勾选真正填错的记录（可一次勾选多条）后再撤回。",
+                    "error",
+                )
+                return redirect(url_for("case_page", cid=cid))
+
+        # 全部校验通过：单事务批量置为已撤回（原数、步号保留）。
+        db = dbmod.get_db()
+        try:
+            db.executemany(
+                "UPDATE measurements SET status = 'withdrawn', "
+                "withdrawn_at = datetime('now', 'localtime') "
+                "WHERE case_id = ? AND id = ? AND status = 'active'",
+                [(cid, mid) for mid in ids],
+            )
+            db.commit()
+        except sqlite3.Error as exc:  # 写库失败也要保证整批不半生效
+            db.rollback()
+            flash(f"撤回未生效：数据库写入失败（{exc}），请重试。", "error")
+            return redirect(url_for("case_page", cid=cid))
+
+        labels = "、".join(f"#{mid}" for mid in ids)
+        flash(
+            f"已撤回 {len(ids)} 条补记（{labels}）：原错种数与步号均保留，已标为“已撤回”留档。"
+            "核算、放行与后续补记校验从此只使用仍有效的记录。",
+            "ok",
+        )
+        return redirect(url_for("case_page", cid=cid))
 
     return app
 
